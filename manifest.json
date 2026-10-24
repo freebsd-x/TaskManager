@@ -1,0 +1,11 @@
+{
+  "name": "Task Manager",
+  "version": "1.0.0",
+  "identifier": "com.freebsdx.taskmanager",
+  "executable": "bin/taskmanager",
+  "icon": "Resources/icon.svg",
+  "permissions": [
+    "com.freebsdx.permission.UI"
+  ],
+  "mime_types": []
+}
