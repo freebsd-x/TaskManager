@@ -344,7 +344,7 @@ int main(int argc, char** argv) {
                 // already-filtered/sorted order. A row tap reports its index into
                 // `sorted`; capture the parallel pid/name arrays to resolve it.
                 std::vector<TableColumn> columns{
-                    {"PID", 64.0f, CellAlign::Right}, {"Name", 180.0f}, {"User", 96.0f},
+                    {"PID", 64.0f, CellAlign::Right}, {"Name", 180.0f, CellAlign::Left, 3.0f}, {"User", 96.0f, CellAlign::Left, 1.0f},
                     {"CPU%", 64.0f, CellAlign::Right}, {"RSS MB", 88.0f, CellAlign::Right},
                     {"State", 88.0f}};
                 std::vector<std::vector<std::string>> table_rows;
