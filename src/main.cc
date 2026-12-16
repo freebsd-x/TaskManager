@@ -6,7 +6,8 @@
 //   • Text filter (substring match on process name)
 //   • Sort by CPU% or RSS (descending)
 //   • Click-to-select row, Kill button sends SIGTERM
-//   • Background thread refreshes every 2 seconds via sysctl + XBus
+//   • Refreshes every 2 seconds. The list and Kill go through the desktop
+//     (com.freebsdx.Process): the sandbox allows neither here.
 
 #include "xkit/widget.h"
 #include "xkit/application.h"
@@ -24,11 +25,9 @@
 #include <cstdio>
 #include <cctype>
 
-// FreeBSD process enumeration
+#include <cmath>
 #include <sys/param.h>
-#include <sys/sysctl.h>
-#include <sys/user.h>
-#include <pwd.h>
+#include <sys/proc.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -55,43 +54,6 @@ static const char* statStr(char s) {
         case SLOCK:  return "Lock";
         default:     return "?";
     }
-}
-
-static std::vector<ProcessInfo> readProcessList() {
-    // KERN_PROC_ALL takes no argument → mib length 3 (a 4th element gives
-    // ENOTDIR, which silently emptied the list).
-    int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
-    size_t len = 0;
-    if (sysctl(mib, 3, nullptr, &len, nullptr, 0) != 0) return {};
-
-    std::vector<kinfo_proc> kp(len / sizeof(kinfo_proc) + 16);
-    len = kp.size() * sizeof(kinfo_proc);
-    if (sysctl(mib, 3, kp.data(), &len, nullptr, 0) != 0) return {};
-
-    size_t count = len / sizeof(kinfo_proc);
-    int pagesize = getpagesize();
-
-    std::vector<ProcessInfo> result;
-    result.reserve(count);
-
-    for (size_t i = 0; i < count; ++i) {
-        const kinfo_proc& k = kp[i];
-        if (k.ki_stat == SZOMB) continue;
-
-        ProcessInfo p;
-        p.pid     = k.ki_pid;
-        p.name    = std::string(k.ki_comm);
-        p.cpu_pct = 100.0f * static_cast<float>(k.ki_pctcpu) / static_cast<float>(FSCALE);
-        p.rss_mb  = static_cast<uint64_t>(k.ki_rssize) * pagesize / 1024 / 1024;
-        p.stat    = k.ki_stat;
-
-        // Resolve username
-        struct passwd* pw = getpwuid(k.ki_uid);
-        p.user = pw ? std::string(pw->pw_name) : std::to_string(k.ki_uid);
-
-        result.push_back(std::move(p));
-    }
-    return result;
 }
 
 // Process list now renders through xkit's TableWidget (real columns + a header),
@@ -137,7 +99,7 @@ int main(int argc, char** argv) {
     auto make_stat_card = [](const char* title,
                              std::shared_ptr<std::shared_ptr<TextWidget>>& val_out,
                              std::shared_ptr<std::shared_ptr<Widget>>& fill_out,
-                             Color accent)
+                             Color accent, bool has_bar = true)
         -> std::shared_ptr<FlexColumn>
     {
         // Label
@@ -145,7 +107,8 @@ int main(int argc, char** argv) {
         lbl->setColor(Color{0.55f, 0.55f, 0.55f, 1.0f});
 
         // Bar fill (starts at 0 width)
-        auto fill = std::make_shared<ContainerWidget>(0.0f, 6.0f, nullptr);
+        auto fill = std::make_shared<FlexRow>();   // (an empty container draws nothing)
+        fill->setFixedSize(1.0f, 6.0f);
         fill->setBackgroundColor(accent);
 
         // Bar background wrapping the fill
@@ -161,6 +124,7 @@ int main(int argc, char** argv) {
         // Card column
         auto card = std::make_shared<FlexColumn>(
             std::vector<std::shared_ptr<Widget>>{ lbl, bar_bg, val_lbl });
+        if (!has_bar) bar_bg->setVisibility(false);
         card->setPadding(8.0f);
         card->setGap(4.0f);
         card->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
@@ -207,7 +171,7 @@ int main(int argc, char** argv) {
             auto mem_card = make_stat_card("Memory",    mem_val_lbl,   mem_bar_fill,
                                            Color{0.45f, 0.85f, 0.45f, 1.0f});
             auto cnt_card = make_stat_card("Processes", proc_cnt_lbl,  proc_cnt_fill,
-                                           Color{0.90f, 0.65f, 0.20f, 1.0f});
+                                           Color{0.90f, 0.65f, 0.20f, 1.0f}, false);   // a count isn't a share of anything
 
             auto stats_row = std::make_shared<FlexRow>(
                 std::vector<std::shared_ptr<Widget>>{ cpu_card, mem_card, cnt_card });
@@ -273,14 +237,26 @@ int main(int argc, char** argv) {
                  rebuild_list, procs, procs_mutex]() {
                     int pid = *selected_pid;
                     if (pid <= 1 || pid == static_cast<int>(getpid())) return;
-                    ::kill(pid, SIGTERM);
-                    *selected_pid = -1;
-                    if (*sel_lbl_ptr)
-                        (*sel_lbl_ptr)->setText("No process selected");
-                    if (*kill_btn_ptr)
-                        (*kill_btn_ptr)->setBackgroundColor(
-                            Color{0.3f, 0.1f, 0.1f, 1.0f});
-                    if (*rebuild_list) (*rebuild_list)();
+                    // The desktop sends it: from its sandbox the app can't signal anything.
+                    if (!g_xbus_ptr) return;
+                    ProcessKillRequest req{};
+                    req.pid_    = static_cast<uint32_t>(pid);
+                    req.signal_ = SIGTERM;
+                    if (*sel_lbl_ptr) (*sel_lbl_ptr)->setText("Ending PID " + std::to_string(pid) + "…");
+                    g_xbus_ptr->Call("com.freebsdx.Process", static_cast<uint32_t>(ProcessOpcode::Kill),
+                        {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
+                        [pid, selected_pid, kill_btn_ptr, sel_lbl_ptr](const XBusMessage& r) {
+                            ProcessKillResult res{};
+                            std::memcpy(&res, r.payload_, sizeof(res));
+                            res.message_[sizeof(res.message_) - 1] = '\0';
+                            if (*sel_lbl_ptr)
+                                (*sel_lbl_ptr)->setText(res.ok_ ? "Asked PID " + std::to_string(pid) + " to end."
+                                                                : std::string(res.message_));
+                            if (!res.ok_ || *selected_pid != pid) return;
+                            *selected_pid = -1;
+                            if (*kill_btn_ptr)
+                                (*kill_btn_ptr)->setBackgroundColor(Color{0.3f, 0.1f, 0.1f, 1.0f});
+                        });
                 });
             kill_btn->setBackgroundColor(Color{0.3f, 0.1f, 0.1f, 1.0f}); // disabled look
             kill_btn->setFixedSize(120.0f, 28.0f);
@@ -418,85 +394,86 @@ int main(int argc, char** argv) {
             // Do an initial rebuild (empty list placeholder)
             if (*rebuild_list) (*rebuild_list)();
 
-            // ── Background refresh thread ────────────────────────────────────
-            std::thread([&xbus,
-                         procs, procs_mutex,
-                         cpu_val_lbl, cpu_bar_fill,
-                         mem_val_lbl, mem_bar_fill,
-                         proc_cnt_lbl, proc_cnt_fill,
-                         uptime_lbl,
-                         rebuild_list]() {
+            // ── Refresh: every 2 seconds, all of it on the UI thread ─────────
+            auto fetching = std::make_shared<std::vector<ProcessInfo>>();
+            auto show = [procs, proc_cnt_lbl, proc_cnt_fill, rebuild_list, fetching]() {
+                *procs = std::move(*fetching);
+                fetching->clear();
+                const size_t cnt = procs->size();
+                if (*proc_cnt_lbl) (*proc_cnt_lbl)->setText(std::to_string(cnt) + " running");
+                if (*proc_cnt_fill)   // full at 400
+                    (*proc_cnt_fill)->setFixedSize(std::floor(220.0f * std::min(1.0f, static_cast<float>(cnt) / 400.0f)), 6.0f);
+                if (*rebuild_list) (*rebuild_list)();
+            };
+            static std::function<void(uint32_t)> fetch_page;
+            fetch_page = [fetching, show](uint32_t page) {
+                g_xbus_ptr->Call("com.freebsdx.Process", static_cast<uint32_t>(ProcessOpcode::ListTop),
+                    {reinterpret_cast<const uint8_t*>(&page), sizeof(page)},
+                    [fetching, show, page](const XBusMessage& r) {
+                        ProcessPage pg{};
+                        std::memcpy(&pg, r.payload_, sizeof(pg));
+                        if (pg.page_ != page) return;              // a late answer to an earlier round
+                        if (page == 0) fetching->clear();
+                        for (uint32_t i = 0; i < std::min<uint32_t>(pg.count_, 3); ++i) {
+                            ProcessEntry e = pg.entries_[i];
+                            e.name_[sizeof(e.name_) - 1] = '\0';
+                            e.user_[sizeof(e.user_) - 1] = '\0';
+                            fetching->push_back({static_cast<int>(e.pid_), e.name_, e.user_,
+                                                 static_cast<float>(e.cpu_pct10_) / 10.0f, e.rss_kb_ / 1024u,
+                                                 static_cast<char>(e.state_)});
+                        }
+                        if (pg.has_more_ && pg.count_ > 0) fetch_page(page + 1);
+                        else show();
+                    });
+            };
+            auto refresh = [cpu_val_lbl, cpu_bar_fill, mem_val_lbl, mem_bar_fill, uptime_lbl]() {
+            // 1. Fetch system stats via XBus
+            g_xbus_ptr->Call("com.freebsdx.System",
+                static_cast<uint32_t>(SystemOpcode::GetStats),
+                {},
+                [cpu_val_lbl, cpu_bar_fill,
+                 mem_val_lbl, mem_bar_fill,
+                 uptime_lbl](const XBusMessage& r) {
+                    SystemInfo s{};
+                    std::memcpy(&s, r.payload_, sizeof(s));
+                    s.uptime_[sizeof(s.uptime_) - 1] = '\0';
+
+                    // CPU card
+                    if (*cpu_val_lbl)
+                        (*cpu_val_lbl)->setText(
+                            std::to_string(s.cpu_usage_) + "% CPU");
+                    if (*cpu_bar_fill) {
+                        float frac = s.cpu_usage_ / 100.0f;
+                        (*cpu_bar_fill)->setFixedSize(
+                            std::clamp(220.0f * frac, 1.0f, 220.0f), 6.0f);   // (0 would mean "as wide as it likes")
+                    }
+
+                    // Memory card
+                    if (*mem_val_lbl) {
+                        char buf[64];
+                        std::snprintf(buf, sizeof(buf), "%u / %u MB",
+                            s.mem_used_mb_, s.mem_total_mb_);
+                        (*mem_val_lbl)->setText(buf);
+                    }
+                    if (*mem_bar_fill && s.mem_total_mb_ > 0) {
+                        float frac = static_cast<float>(s.mem_used_mb_) /
+                                     static_cast<float>(s.mem_total_mb_);
+                        (*mem_bar_fill)->setFixedSize(
+                            std::clamp(220.0f * frac, 1.0f, 220.0f), 6.0f);
+                    }
+
+                    // Uptime
+                    if (*uptime_lbl)
+                        (*uptime_lbl)->setText(
+                            std::string("up ") + s.uptime_);
+                });
+                fetch_page(0);
+            };
+            refresh();
+            std::thread([refresh]() {
                 while (true) {
                     std::this_thread::sleep_for(std::chrono::seconds(2));
-
-                    // 1. Fetch system stats via XBus
-                    xbus.Call("com.freebsdx.System",
-                        static_cast<uint32_t>(SystemOpcode::GetStats),
-                        {},
-                        [cpu_val_lbl, cpu_bar_fill,
-                         mem_val_lbl, mem_bar_fill,
-                         uptime_lbl](const XBusMessage& r) {
-                            SystemInfo s{};
-                            std::memcpy(&s, r.payload_, sizeof(s));
-                            s.uptime_[sizeof(s.uptime_) - 1] = '\0';
-
-                            // CPU card
-                            if (*cpu_val_lbl)
-                                (*cpu_val_lbl)->setText(
-                                    std::to_string(s.cpu_usage_) + "% CPU");
-                            if (*cpu_bar_fill) {
-                                float frac = s.cpu_usage_ / 100.0f;
-                                (*cpu_bar_fill)->setFixedSize(
-                                    static_cast<float>(static_cast<int>(220.0f * frac)),
-                                    6.0f);
-                            }
-
-                            // Memory card
-                            if (*mem_val_lbl) {
-                                char buf[64];
-                                std::snprintf(buf, sizeof(buf), "%u / %u MB",
-                                    s.mem_used_mb_, s.mem_total_mb_);
-                                (*mem_val_lbl)->setText(buf);
-                            }
-                            if (*mem_bar_fill && s.mem_total_mb_ > 0) {
-                                float frac = static_cast<float>(s.mem_used_mb_) /
-                                             static_cast<float>(s.mem_total_mb_);
-                                (*mem_bar_fill)->setFixedSize(
-                                    static_cast<float>(static_cast<int>(220.0f * frac)),
-                                    6.0f);
-                            }
-
-                            // Uptime
-                            if (*uptime_lbl)
-                                (*uptime_lbl)->setText(
-                                    std::string("up ") + s.uptime_);
-                        });
-
-                    // 2. Read process list
-                    auto new_procs = readProcessList();
-                    {
-                        std::lock_guard<std::mutex> lk(*procs_mutex);
-                        *procs = std::move(new_procs);
-                    }
-
-                    // 3. Update process count card
-                    {
-                        std::lock_guard<std::mutex> lk(*procs_mutex);
-                        size_t cnt = procs->size();
-                        if (*proc_cnt_lbl)
-                            (*proc_cnt_lbl)->setText(std::to_string(cnt) + " running");
-                        if (*proc_cnt_fill) {
-                            // Scale bar: clamp at 400 processes = 100%
-                            float frac = static_cast<float>(cnt) / 400.0f;
-                            if (frac > 1.0f) frac = 1.0f;
-                            (*proc_cnt_fill)->setFixedSize(
-                                static_cast<float>(static_cast<int>(220.0f * frac)),
-                                6.0f);
-                        }
-                    }
-
-                    // 4. Rebuild the process list UI
-                    if (*rebuild_list) (*rebuild_list)();
+                    XApplication::post(refresh);
                 }
             }).detach();
         });
