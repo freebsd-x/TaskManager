@@ -1,480 +1,377 @@
-// TaskManager.xapp — Activity Monitor for FreeBSD-X
+// Task Manager: what the computer is doing over the last five minutes, the programs
+// that are running, and ending one of them.
 //
-// Features:
-//   • Three stat cards (CPU %, Memory used/total, Process count) with fill bars
-//   • Scrollable process list with PID, name, user, CPU%, RSS, state columns
-//   • Text filter (substring match on process name)
-//   • Sort by CPU% or RSS (descending)
-//   • Click-to-select row, Kill button sends SIGTERM
-//   • Refreshes every 2 seconds. The list and Kill go through the desktop
-//     (com.freebsdx.Process): the sandbox allows neither here.
+// Its figures, the list and the ending go through the desktop (com.freebsdx.Process):
+// the sandbox allows none of them here.
 
-#include "xkit/widget.h"
+#include "plot.h"
+#include "tasks.h"
+#include "xkit/app_settings.h"
 #include "xkit/application.h"
+#include "xkit/dialog.h"
+#include "xkit/list_view.h"
+#include "xkit/widget.h"
 #include "xkit/xbus_client.h"
 #include "shared/protocol.h"
-#include <memory>
-#include <string>
-#include <vector>
-#include <mutex>
-#include <thread>
-#include <chrono>
 #include <algorithm>
-#include <functional>
+#include <array>
+#include <chrono>
 #include <cstring>
-#include <cstdio>
-#include <cctype>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
 
-#include <cmath>
-#include <sys/param.h>
-#include <sys/proc.h>
 #include <signal.h>
 #include <unistd.h>
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
+using Widgets = std::vector<std::shared_ptr<Widget>>;
 
-// ── ProcessInfo ───────────────────────────────────────────────────────────────
+namespace {
 
-struct ProcessInfo {
-    int         pid;
-    std::string name;
-    std::string user;
-    float       cpu_pct;
-    uint64_t    rss_mb;
-    char        stat;
-};
+constexpr Color kText{0.92f, 0.93f, 0.95f, 1.0f}, kDim{0.60f, 0.62f, 0.68f, 1.0f};
+constexpr Color kPane{0.12f, 0.12f, 0.15f, 1.0f}, kCard{0.17f, 0.17f, 0.20f, 1.0f}, kKey{0.22f, 0.22f, 0.26f, 1.0f};
+constexpr Color kRed{0.72f, 0.18f, 0.18f, 1.0f};
+// The graphs' two lines; far enough apart for any eyes, and each has its name beside it.
+constexpr Color kFirst{0.200f, 0.549f, 0.929f, 1.0f}, kSecond{0.906f, 0.400f, 0.141f, 1.0f};
+#ifndef REFRESH_MS
+#define REFRESH_MS (tasks::History::kSeconds * 1000)
+#endif
+constexpr auto kPatience = std::chrono::seconds(4);          // for a program asked to end
 
-static const char* statStr(char s) {
-    switch (s) {
-        case SRUN:   return "Run";
-        case SSLEEP: return "Sleep";
-        case SSTOP:  return "Stop";
-        case SWAIT:  return "Wait";
-        case SLOCK:  return "Lock";
-        default:     return "?";
-    }
+std::shared_ptr<TextWidget> label(const std::string& s, float size, Color c, int weight = 400) {
+    auto t = std::make_shared<TextWidget>(s, size);
+    t->setColor(c);
+    t->setFontWeight(weight);
+    return t;
 }
 
-// Process list now renders through xkit's TableWidget (real columns + a header),
-// replacing the old monospace-padded formatRow.
+// One card: its name, what it is now (or was, at the pointer), and the graph.
+struct Card {
+    struct Part { std::string name; Color color; double tasks::Sample::* value; std::shared_ptr<TextWidget> text; };
+    std::vector<Part> parts;
+    bool share = false;                                       // of all there is; else a speed
+    std::shared_ptr<TextWidget> top;
+    std::shared_ptr<tasks::Plot> plot;
+};
 
-// ── Sort mode ─────────────────────────────────────────────────────────────────
+class TaskManager {
+public:
+    std::shared_ptr<Widget> build() {
+        cards_[0] = {{{"", kFirst, &tasks::Sample::cpu, nullptr}}, true, nullptr, nullptr};
+        cards_[1] = {{{"", kFirst, &tasks::Sample::mem, nullptr}}, true, nullptr, nullptr};
+        cards_[2] = {{{"Read", kFirst, &tasks::Sample::read, nullptr}, {"Write", kSecond, &tasks::Sample::written, nullptr}}, false, nullptr, nullptr};
+        cards_[3] = {{{"In", kFirst, &tasks::Sample::in, nullptr}, {"Out", kSecond, &tasks::Sample::out, nullptr}}, false, nullptr, nullptr};
+        auto graphs = std::make_shared<FlexRow>(Widgets{card(0, "Processor"), card(1, "Memory"), card(2, "Disk"), card(3, "Network")});
+        graphs->setPadding(10);
+        graphs->setGap(10);
+        graphs->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        graphs->setBackgroundColor(kPane);
 
-enum class SortMode { ByCpu, ByMem };
+        find_ = std::make_shared<TextInputWidget>("");
+        find_->setFixedSize(0, 34);
+        find_->setBackgroundColor(kKey);
+        find_->setBorderRadius(6);
+        find_->setFontSize(13.0f);
+        find_->setPadding(8);
+        find_->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        find_->setPlaceholder("Filter by name…");
+        find_->setFlexGrow(1.0f);
+        find_->setOnChanged([this](const std::string&) { show(); });
+        when_ = label("", 12.0f, kDim);
+        auto bar = std::make_shared<FlexRow>(Widgets{find_, when_});
+        bar->setPadding(8);
+        bar->setGap(12);
+        bar->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        bar->setBackgroundColor(kPane);
 
-// ── App ───────────────────────────────────────────────────────────────────────
+        headings_ = std::make_shared<FlexRow>();
+        headings_->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        headings_->setBackgroundColor(kPane);
+        list_ = std::make_shared<ListViewWidget>();
+        list_->setPlain(true);
+        list_->setAccessibilityLabel("Programs");
+        list_->setOnOpen([this](size_t i) { list_->setCurrent(i); chosen(); });
+        auto scroll = std::make_shared<ScrollViewWidget>(list_);
+        scroll->setFlexGrow(1.0f);
 
-int main(int argc, char** argv) {
-    (void)argc; (void)argv;
+        end_ = std::make_shared<ButtonWidget>(label("End Process", 13.0f, kText), [this] { askToEnd(); });
+        end_->setPadding(8);
+        end_->setBorderRadius(8);
+        about_ = label("Click a program to choose it.", 12.0f, kDim);
+        about_->setFlexGrow(1.0f);
+        count_ = label("", 12.0f, kDim);
+        auto foot = std::make_shared<FlexRow>(Widgets{end_, about_, count_});
+        foot->setPadding(8);
+        foot->setGap(10);
+        foot->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        foot->setBackgroundColor(kPane);
 
-    // ── Shared state ──────────────────────────────────────────────────────────
-    auto procs       = std::make_shared<std::vector<ProcessInfo>>();
-    auto procs_mutex = std::make_shared<std::mutex>();
-    auto selected_pid = std::make_shared<int>(-1);
-    auto sort_mode   = std::make_shared<SortMode>(SortMode::ByCpu);
-    auto filter_str  = std::make_shared<std::string>("");
+        auto root = std::make_shared<FlexColumn>(Widgets{graphs, bar, headings_, scroll, foot});
+        root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        root->setBackgroundColor({0.10f, 0.10f, 0.12f, 1.0f});
+        showHeadings();
+        showEnd();
+        return root;
+    }
 
-    // Pointers to widgets that need updating from the background thread
-    auto cpu_val_lbl    = std::make_shared<std::shared_ptr<TextWidget>>();
-    auto cpu_bar_fill   = std::make_shared<std::shared_ptr<Widget>>();
-    auto mem_val_lbl    = std::make_shared<std::shared_ptr<TextWidget>>();
-    auto mem_bar_fill   = std::make_shared<std::shared_ptr<Widget>>();
-    auto proc_cnt_lbl   = std::make_shared<std::shared_ptr<TextWidget>>();
-    auto proc_cnt_fill  = std::make_shared<std::shared_ptr<Widget>>();
-    auto uptime_lbl     = std::make_shared<std::shared_ptr<TextWidget>>();
-    auto proc_col_ptr   = std::make_shared<std::shared_ptr<FlexColumn>>();
-    auto kill_btn_ptr   = std::make_shared<std::shared_ptr<ButtonWidget>>();
-    auto sel_lbl_ptr    = std::make_shared<std::shared_ptr<TextWidget>>();
-    auto proc_total_lbl_ptr = std::make_shared<std::shared_ptr<TextWidget>>();
+    void start(XBusClient& bus) {
+        bus_ = &bus;
+        XApplication::setTitle("Task Manager");
+        AppSettings::load("sort", [this](const std::string& v) { sort_ = tasks::sortOf(v); showHeadings(); show(); });
+        refresh();
+        std::thread([this] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(REFRESH_MS));
+                XApplication::post([this] { refresh(); });
+            }
+        }).detach();
+    }
 
-    // Rebuild lambda (forward declared)
-    auto rebuild_list = std::make_shared<std::function<void()>>();
+private:
+    // ── The graphs ──────────────────────────────────────────────────────────
+    std::shared_ptr<Widget> card(size_t i, const std::string& name) {
+        Card& c = cards_[i];
+        c.top = label(c.share ? "100%" : "", 10.0f, kDim);
+        auto title = label(name, 12.0f, kDim, 600);
+        title->setFlexGrow(1.0f);
+        auto head = std::make_shared<FlexRow>(Widgets{title, c.top});
+        head->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        auto values = std::make_shared<FlexColumn>();
+        for (auto& p : c.parts) {
+            p.text = label("–", c.share ? 20.0f : 12.0f, kText, c.share ? 300 : 400);
+            if (c.share) { values->addChild(p.text); continue; }
+            auto key = std::make_shared<FlexRow>(Widgets{std::make_shared<Spacer>(8, 3)});
+            key->setBackgroundColor(p.color);
+            key->setKeepColors(true);
+            key->setFixedSize(8, 3);
+            auto line = std::make_shared<FlexRow>(Widgets{key, label(p.name, 12.0f, kDim), p.text});
+            line->setGap(6);
+            line->setCrossAxisAlignment(CrossAxisAlignment::Center);
+            values->addChild(line);
+        }
+        values->setFixedSize(0, 32 * textScale());             // (so the graphs are all at one height)
+        c.plot = std::make_shared<tasks::Plot>(tasks::History::kKept);
+        c.plot->setAccessibilityLabel(name + " over the last five minutes");
+        c.plot->on_pointed = [this, i](size_t at) { at_ = at; pointed_ = i; XApplication::post([this] { showCards(); }); };
+        auto col = std::make_shared<FlexColumn>(Widgets{head, values, c.plot});
+        col->setPadding(8);
+        col->setGap(6);
+        col->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        col->setBackgroundColor(kCard);
+        col->setBorderRadius(8);
+        col->setFlexBasis(0);
+        col->setFlexGrow(1.0f);
+        return col;
+    }
 
-    // ── Static XBus pointer for background thread ─────────────────────────────
-    [[maybe_unused]] static XBusClient* g_xbus_ptr = nullptr;
+    void showCards() {
+        const auto& all = history_.all();
+        if (all.empty()) return;
+        for (size_t i = 0; i < cards_.size(); ++i) {
+            Card& c = cards_[i];
+            // The moment pointed at in one is shown in all: what was the disk doing when the processor was busy?
+            const size_t back = at_ != tasks::Plot::kNone && at_ < all.size() ? at_ : 0;
+            const tasks::Sample& now = all[all.size() - 1 - back];
+            c.plot->pointed = at_ < all.size() ? at_ : tasks::Plot::kNone;
+            std::vector<tasks::Plot::Line> lines;
+            double most = 0;
+            for (auto& p : c.parts) {
+                tasks::Plot::Line l{p.color, {}};
+                for (const auto& s : all) { l.values.push_back(s.*p.value); most = std::max(most, s.*p.value); }
+                lines.push_back(std::move(l));
+                p.text->setText(c.share ? tasks::percent(now.*p.value) : tasks::speed(now.*p.value));
+            }
+            if (i == 1 && totals_.mem_all) {
+                const auto whole = static_cast<double>(totals_.mem_all);
+                cards_[1].parts[0].text->setText(tasks::size(now.mem * whole));
+                c.top->setText("of " + tasks::size(whole));
+            }
+            const double top = c.share ? 1.0 : tasks::ceiling(most);
+            if (!c.share) c.top->setText(tasks::speed(top));
+            c.plot->set(std::move(lines), top);
+        }
+        when_->setText(at_ < all.size() ? tasks::ago(static_cast<int>(at_) * tasks::History::kSeconds) : "Last 5 minutes");
+        XApplication::requestFrame();
+    }
 
-    // ── Helper: make stat card ────────────────────────────────────────────────
-    // Returns {card, bar_fill_widget, value_label_widget}
-    auto make_stat_card = [](const char* title,
-                             std::shared_ptr<std::shared_ptr<TextWidget>>& val_out,
-                             std::shared_ptr<std::shared_ptr<Widget>>& fill_out,
-                             Color accent, bool has_bar = true)
-        -> std::shared_ptr<FlexColumn>
-    {
-        // Label
-        auto lbl = std::make_shared<TextWidget>(title, 11.0f);
-        lbl->setColor(Color{0.55f, 0.55f, 0.55f, 1.0f});
-
-        // Bar fill (starts at 0 width)
-        auto fill = std::make_shared<FlexRow>();   // (an empty container draws nothing)
-        fill->setFixedSize(1.0f, 6.0f);
-        fill->setBackgroundColor(accent);
-
-        // Bar background wrapping the fill
-        auto bar_bg = std::make_shared<FlexRow>(
-            std::vector<std::shared_ptr<Widget>>{ fill });
-        bar_bg->setFixedSize(220.0f, 6.0f);
-        bar_bg->setBackgroundColor(Color{0.25f, 0.25f, 0.28f, 1.0f});
-
-        // Value label
-        auto val_lbl = std::make_shared<TextWidget>("--", 12.0f);
-        val_lbl->setColor(Color{0.9f, 0.9f, 0.9f, 1.0f});
-
-        // Card column
-        auto card = std::make_shared<FlexColumn>(
-            std::vector<std::shared_ptr<Widget>>{ lbl, bar_bg, val_lbl });
-        if (!has_bar) bar_bg->setVisibility(false);
-        card->setPadding(8.0f);
-        card->setGap(4.0f);
-        card->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
-        card->setFlexGrow(1.0f);
-
-        *val_out  = val_lbl;
-        *fill_out = fill;
-        return card;
-    };
-
-    // ── Build root ────────────────────────────────────────────────────────────
-    // (constructed outside Run so background thread can reference shared ptrs)
-
-    // Will be populated inside Run lambda
-    auto root_col = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-    root_col->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
-
-    return XApplication::Run(root_col, "/tmp/freebsdx.sock", /*sandboxed=*/false,
-                             /*is_shell=*/false,
-        [&](XBusClient& xbus) {
-            g_xbus_ptr = &xbus;
-            XApplication::setTitle("Task Manager");
-
-            // ── Title row ────────────────────────────────────────────────────
-            auto title_lbl = std::make_shared<TextWidget>("Task Manager", 16.0f);
-            title_lbl->setColor(Color{0.95f, 0.95f, 0.95f, 1.0f});
-            title_lbl->setFlexGrow(1.0f);
-
-            auto uptime_widget = std::make_shared<TextWidget>("", 13.0f);
-            uptime_widget->setColor(Color{0.55f, 0.55f, 0.55f, 1.0f});
-            *uptime_lbl = uptime_widget;
-
-            auto title_row = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{ title_lbl, uptime_widget });
-            title_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-            title_row->setFixedSize(0.0f, 44.0f);
-            title_row->setPadding(10.0f);
-            title_row->setGap(8.0f);
-            title_row->setBackgroundColor(Color{0.12f, 0.12f, 0.14f, 1.0f});
-
-            // ── Stats row ────────────────────────────────────────────────────
-            auto cpu_card = make_stat_card("CPU",       cpu_val_lbl,   cpu_bar_fill,
-                                           Color{0.30f, 0.65f, 0.95f, 1.0f});
-            auto mem_card = make_stat_card("Memory",    mem_val_lbl,   mem_bar_fill,
-                                           Color{0.45f, 0.85f, 0.45f, 1.0f});
-            auto cnt_card = make_stat_card("Processes", proc_cnt_lbl,  proc_cnt_fill,
-                                           Color{0.90f, 0.65f, 0.20f, 1.0f}, false);   // a count isn't a share of anything
-
-            auto stats_row = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{ cpu_card, mem_card, cnt_card });
-            stats_row->setFixedSize(0.0f, 72.0f);
-            stats_row->setPadding(10.0f);
-            stats_row->setGap(10.0f);
-            stats_row->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
-
-            // ── Filter / sort row ────────────────────────────────────────────
-            auto search_input = std::make_shared<TextInputWidget>("");
-            search_input->setPlaceholder("Filter by name...");
-            search_input->setFixedSize(0.0f, 28.0f);
-            search_input->setFlexGrow(1.0f);
-            search_input->setOnChanged([filter_str, rebuild_list](const std::string& txt) {
-                *filter_str = txt;
-                if (*rebuild_list) (*rebuild_list)();
+    // ── The list ────────────────────────────────────────────────────────────
+    void showHeadings() {
+        headings_->clearChildren();
+        const float ts = textScale();
+        const auto heading = [this](const std::string& s, tasks::By by) {
+            const bool on = sort_.by == by;
+            auto b = std::make_shared<ButtonWidget>(label(s + (on ? sort_.down ? " ▾" : " ▴" : ""), 12.0f, on ? kText : kDim), [this, by] {
+                sort_ = tasks::clicked(sort_, by);
+                AppSettings::save("sort", tasks::sortText(sort_));
+                XApplication::post([this] { showHeadings(); show(); });
             });
+            b->setBackgroundColor({0, 0, 0, 0});
+            b->setPadding(8);
+            b->setAccessibilityLabel("Sort by " + s + (on ? sort_.down ? ", now from the last" : ", now from the first" : ""));
+            return b;
+        };
+        headings_->addChild(std::make_shared<Spacer>(8, 1));
+        headings_->addChild(heading("Name", tasks::By::Name));
+        headings_->addChild(std::make_shared<Spacer>(1, 1, true));
+        static const struct { const char* name; tasks::By by; ListColumn col; } cols[] = {
+            {"PID", tasks::By::Pid, {72, true}}, {"User", tasks::By::User, {96, false}}, {"CPU", tasks::By::Cpu, {72, true}},
+            {"Memory", tasks::By::Memory, {92, true}}, {"State", tasks::By::State, {86, false}}};
+        std::vector<ListColumn> widths;
+        for (const auto& c : cols) {
+            auto cell = std::make_shared<FlexRow>(Widgets{heading(c.name, c.by)});
+            cell->setFixedSize(c.col.width * ts, 30.0f * ts);
+            cell->setCrossAxisAlignment(CrossAxisAlignment::Center);
+            cell->setMainAxisAlignment(c.col.right ? MainAxisAlignment::End : MainAxisAlignment::Start);
+            headings_->addChild(cell);
+            widths.push_back(c.col);
+        }
+        headings_->addChild(std::make_shared<Spacer>(16, 1));
+        list_->setColumns(std::move(widths));
+        XApplication::requestFrame();
+    }
 
-            auto sort_cpu_btn = std::make_shared<ButtonWidget>(
-                std::make_shared<TextWidget>("Sort: CPU", 12.0f),
-                [sort_mode, rebuild_list]() {
-                    *sort_mode = SortMode::ByCpu;
-                    if (*rebuild_list) (*rebuild_list)();
-                });
-            sort_cpu_btn->setBackgroundColor(Color{0.22f, 0.22f, 0.25f, 1.0f});
-            sort_cpu_btn->setFixedSize(80.0f, 28.0f);
+    void show() {
+        keepChoice();
+        shown_ = tasks::listed(all_, find_->text(), sort_);
+        std::vector<ListRow> rows;
+        size_t at = ListViewWidget::kNone;
+        for (const auto& p : shown_) {
+            if (chosen_ && p.pid == chosen_->pid) at = rows.size();
+            rows.push_back({.text = p.name, .cells = {std::to_string(p.pid), p.user, tasks::percent(p.cpu / 100), tasks::size(static_cast<double>(p.memory)), tasks::stateText(p.state)}});
+        }
+        list_->setRows(std::move(rows));
+        list_->setCurrent(at);
+        count_->setText(shown_.size() == all_.size() ? std::to_string(all_.size()) + " running" : std::to_string(shown_.size()) + " of " + std::to_string(all_.size()) + " running");
+        XApplication::requestFrame();
+    }
 
-            auto sort_mem_btn = std::make_shared<ButtonWidget>(
-                std::make_shared<TextWidget>("Sort: Mem", 12.0f),
-                [sort_mode, rebuild_list]() {
-                    *sort_mode = SortMode::ByMem;
-                    if (*rebuild_list) (*rebuild_list)();
-                });
-            sort_mem_btn->setBackgroundColor(Color{0.22f, 0.22f, 0.25f, 1.0f});
-            sort_mem_btn->setFixedSize(80.0f, 28.0f);
+    // The row the keys went to is the one chosen.
+    void keepChoice() {
+        if (list_->current() < shown_.size() && (!chosen_ || chosen_->pid != shown_[list_->current()].pid)) chosen();
+    }
+    void chosen() {
+        if (list_->current() >= shown_.size()) return;
+        chosen_ = shown_[list_->current()];
+        say(chosen_->name + ", PID " + std::to_string(chosen_->pid) + (chosen_->mine ? "" : ". It belongs to the system or another user, so it can't be ended here."));
+        showEnd();
+    }
+    void say(const std::string& s) { about_->setText(s); XApplication::requestFrame(); }
+    void showEnd() {
+        const bool can = chosen_ && chosen_->mine;
+        end_->setBackgroundColor(can ? kRed : kKey);
+        end_->setEnabled(can);
+    }
 
-            auto filter_row = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{
-                    search_input, sort_cpu_btn, sort_mem_btn });
-            filter_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-            filter_row->setFixedSize(0.0f, 44.0f);
-            filter_row->setPadding(8.0f);
-            filter_row->setGap(8.0f);
-            filter_row->setBackgroundColor(Color{0.12f, 0.12f, 0.14f, 1.0f});
+    // ── Ending one ──────────────────────────────────────────────────────────
+    void askToEnd() {
+        keepChoice();
+        if (!chosen_ || !chosen_->mine) return;
+        if (chosen_->pid == ::getpid()) { say("That's Task Manager itself. Close its window instead."); return; }
+        const tasks::Process p = *chosen_;
+        Dialog::confirm("End " + p.name + "?", p.app ? "Anything not saved in it is lost." : "Whatever it's doing stops, and anything not saved in it is lost.", "End",
+                        [this, p] { end(p, SIGTERM); });
+    }
 
-            // ── Process column (header + rows) ───────────────────────────────
-            auto proc_col = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-            proc_col->setGap(1.0f);
-            *proc_col_ptr = proc_col;
-            // The process TableWidget (rebuilt by rebuild_list, with its own
-            // header) is added into proc_col; no static header row here.
+    void end(const tasks::Process& p, int how) {
+        ProcessKillRequest req{};
+        req.pid_ = static_cast<uint32_t>(p.pid);
+        req.signal_ = static_cast<uint32_t>(how);
+        say("Ending " + p.name + "…");
+        bus_->Call("com.freebsdx.Process", static_cast<uint32_t>(ProcessOpcode::Kill), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
+                   [this, p, how](const XBusMessage& m) {
+                       ProcessKillResult r{};
+                       std::memcpy(&r, m.payload_, sizeof(r));
+                       r.message_[sizeof(r.message_) - 1] = '\0';
+                       if (!r.ok_) { say(r.message_); return; }
+                       if (how == SIGTERM) { ending_ = p; asked_ = std::chrono::steady_clock::now(); }
+                   });
+    }
 
-            auto proc_scroll = std::make_shared<ScrollViewWidget>(proc_col);
-            proc_scroll->setFlexGrow(1.0f);
+    // Is what was asked to end still there? Forcing it is the user's to say.
+    void checkEnding() {
+        const auto there = [this](const tasks::Process& p) { return std::ranges::any_of(all_, [&](const auto& q) { return q.pid == p.pid && q.name == p.name; }); };
+        if (chosen_ && !there(*chosen_)) {
+            say(chosen_->name + " has ended.");
+            chosen_.reset();
+            list_->setCurrent(ListViewWidget::kNone);
+            showEnd();
+        }
+        if (!ending_) return;
+        if (!there(*ending_)) { ending_.reset(); return; }
+        if (std::chrono::steady_clock::now() - asked_ < kPatience) return;
+        const tasks::Process p = *std::exchange(ending_, std::nullopt);
+        say(p.name + " is still running.");
+        Dialog::show(p.name + " isn't reacting", "It was asked to end and is still running. Forcing ends it at once, whatever it's doing.",
+                     {{"Leave It", nullptr, false}, {"Force", [this, p, there] { if (there(p)) end(p, SIGKILL); }, true}});
+    }
 
-            // ── Footer row ───────────────────────────────────────────────────
-            auto kill_label = std::make_shared<TextWidget>("Kill Process", 13.0f);
-            kill_label->setColor(Color{1.0f, 1.0f, 1.0f, 1.0f});
-
-            auto kill_btn = std::make_shared<ButtonWidget>(
-                kill_label,
-                [selected_pid, kill_btn_ptr, sel_lbl_ptr, proc_total_lbl_ptr,
-                 rebuild_list, procs, procs_mutex]() {
-                    int pid = *selected_pid;
-                    if (pid <= 1 || pid == static_cast<int>(getpid())) return;
-                    // The desktop sends it: from its sandbox the app can't signal anything.
-                    if (!g_xbus_ptr) return;
-                    ProcessKillRequest req{};
-                    req.pid_    = static_cast<uint32_t>(pid);
-                    req.signal_ = SIGTERM;
-                    if (*sel_lbl_ptr) (*sel_lbl_ptr)->setText("Ending PID " + std::to_string(pid) + "…");
-                    g_xbus_ptr->Call("com.freebsdx.Process", static_cast<uint32_t>(ProcessOpcode::Kill),
-                        {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                        [pid, selected_pid, kill_btn_ptr, sel_lbl_ptr](const XBusMessage& r) {
-                            ProcessKillResult res{};
-                            std::memcpy(&res, r.payload_, sizeof(res));
-                            res.message_[sizeof(res.message_) - 1] = '\0';
-                            if (*sel_lbl_ptr)
-                                (*sel_lbl_ptr)->setText(res.ok_ ? "Asked PID " + std::to_string(pid) + " to end."
-                                                                : std::string(res.message_));
-                            if (!res.ok_ || *selected_pid != pid) return;
-                            *selected_pid = -1;
-                            if (*kill_btn_ptr)
-                                (*kill_btn_ptr)->setBackgroundColor(Color{0.3f, 0.1f, 0.1f, 1.0f});
-                        });
-                });
-            kill_btn->setBackgroundColor(Color{0.3f, 0.1f, 0.1f, 1.0f}); // disabled look
-            kill_btn->setFixedSize(120.0f, 28.0f);
-            *kill_btn_ptr = kill_btn;
-
-            auto sel_lbl = std::make_shared<TextWidget>("No process selected", 12.0f);
-            sel_lbl->setColor(Color{0.55f, 0.55f, 0.55f, 1.0f});
-            sel_lbl->setFlexGrow(1.0f);
-            *sel_lbl_ptr = sel_lbl;
-
-            auto proc_total_lbl = std::make_shared<TextWidget>("0 processes", 12.0f);
-            proc_total_lbl->setColor(Color{0.50f, 0.50f, 0.50f, 1.0f});
-            *proc_total_lbl_ptr = proc_total_lbl;
-
-            auto footer_row = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{
-                    kill_btn, sel_lbl, proc_total_lbl });
-            footer_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-            footer_row->setFixedSize(0.0f, 44.0f);
-            footer_row->setPadding(8.0f);
-            footer_row->setGap(8.0f);
-            footer_row->setBackgroundColor(Color{0.12f, 0.12f, 0.14f, 1.0f});
-
-            // ── Assemble root ────────────────────────────────────────────────
-            root_col->addChild(title_row);
-            root_col->addChild(std::make_shared<DividerWidget>(1.0f));
-            root_col->addChild(stats_row);
-            root_col->addChild(std::make_shared<DividerWidget>(0.5f));
-            root_col->addChild(filter_row);
-            root_col->addChild(std::make_shared<DividerWidget>(0.5f));
-            root_col->addChild(proc_scroll);
-            root_col->addChild(std::make_shared<DividerWidget>(1.0f));
-            root_col->addChild(footer_row);
-
-            // ── Rebuild list lambda ──────────────────────────────────────────
-            *rebuild_list = [procs, procs_mutex, selected_pid, sort_mode, filter_str,
-                              proc_col_ptr, kill_btn_ptr, sel_lbl_ptr,
-                              proc_total_lbl_ptr, rebuild_list]() {
-                auto col = *proc_col_ptr;
-                if (!col) return;
-
-                // Rebuild the process list fresh as a single TableWidget.
-                col->clearChildren();
-
-                // Copy + filter + sort
-                std::vector<ProcessInfo> sorted;
-                {
-                    std::lock_guard<std::mutex> lk(*procs_mutex);
-                    sorted = *procs;
-                }
-
-                if (!filter_str->empty()) {
-                    const std::string& fl = *filter_str;
-                    auto toLower = [](std::string s) {
-                        for (auto& c : s)
-                            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                        return s;
-                    };
-                    std::string fll = toLower(fl);
-                    sorted.erase(std::remove_if(sorted.begin(), sorted.end(),
-                        [&](const ProcessInfo& p) {
-                            return toLower(p.name).find(fll) == std::string::npos;
-                        }),
-                        sorted.end());
-                }
-
-                if (*sort_mode == SortMode::ByCpu) {
-                    std::sort(sorted.begin(), sorted.end(),
-                        [](const ProcessInfo& a, const ProcessInfo& b) {
-                            return a.cpu_pct > b.cpu_pct;
-                        });
-                } else {
-                    std::sort(sorted.begin(), sorted.end(),
-                        [](const ProcessInfo& a, const ProcessInfo& b) {
-                            return a.rss_mb > b.rss_mb;
-                        });
-                }
-
-                // Update proc count label
-                if (*proc_total_lbl_ptr)
-                    (*proc_total_lbl_ptr)->setText(
-                        std::to_string(sorted.size()) + " processes");
-
-                // Build the table: one string-cell row per process, in the app's
-                // already-filtered/sorted order. A row tap reports its index into
-                // `sorted`; capture the parallel pid/name arrays to resolve it.
-                std::vector<TableColumn> columns{
-                    {"PID", 64.0f, CellAlign::Right}, {"Name", 180.0f, CellAlign::Left, 3.0f}, {"User", 96.0f, CellAlign::Left, 1.0f},
-                    {"CPU%", 64.0f, CellAlign::Right}, {"RSS MB", 88.0f, CellAlign::Right},
-                    {"State", 88.0f}};
-                std::vector<std::vector<std::string>> table_rows;
-                auto row_pids  = std::make_shared<std::vector<int>>();
-                auto row_names = std::make_shared<std::vector<std::string>>();
-                table_rows.reserve(sorted.size());
-                for (const ProcessInfo& p : sorted) {
-                    table_rows.push_back({
-                        std::to_string(p.pid), p.name, p.user,
-                        std::to_string(static_cast<int>(p.cpu_pct)) + "%",
-                        std::to_string(p.rss_mb), std::string(statStr(p.stat))});
-                    row_pids->push_back(p.pid);
-                    row_names->push_back(p.name);
-                }
-
-                auto table = std::make_shared<TableWidget>(
-                    std::move(columns), std::move(table_rows),
-                    [row_pids, row_names, selected_pid, kill_btn_ptr, sel_lbl_ptr](int i) {
-                        if (i < 0 || i >= static_cast<int>(row_pids->size())) return;
-                        int row_pid = (*row_pids)[static_cast<size_t>(i)];
-                        *selected_pid = row_pid;
-                        if (*sel_lbl_ptr)
-                            (*sel_lbl_ptr)->setText(
-                                "PID " + std::to_string(row_pid) + ": " +
-                                (*row_names)[static_cast<size_t>(i)]);
-                        if (*kill_btn_ptr) {
-                            bool killable = row_pid > 1 && row_pid != static_cast<int>(getpid());
-                            (*kill_btn_ptr)->setBackgroundColor(
-                                killable ? Color{0.70f, 0.15f, 0.15f, 1.0f}
-                                         : Color{0.3f,  0.10f, 0.10f, 1.0f});
-                        }
-                    });
-                // The app owns filtering/sorting (CPU vs RSS), so the table just
-                // displays; column-header sorting is left off here.
-                table->setSortable(false);
-                // Keep the selected process highlighted across refreshes: map the
-                // persisted selected pid back to its current row.
-                for (size_t i = 0; i < row_pids->size(); ++i) {
-                    if ((*row_pids)[i] == *selected_pid) {
-                        table->setSelectedRow(static_cast<int>(i));
-                        break;
-                    }
-                }
-                col->addChild(table);
-            };
-
-            // Do an initial rebuild (empty list placeholder)
-            if (*rebuild_list) (*rebuild_list)();
-
-            // ── Refresh: every 2 seconds, all of it on the UI thread ─────────
-            auto fetching = std::make_shared<std::vector<ProcessInfo>>();
-            auto show = [procs, proc_cnt_lbl, proc_cnt_fill, rebuild_list, fetching]() {
-                *procs = std::move(*fetching);
-                fetching->clear();
-                const size_t cnt = procs->size();
-                if (*proc_cnt_lbl) (*proc_cnt_lbl)->setText(std::to_string(cnt) + " running");
-                if (*proc_cnt_fill)   // full at 400
-                    (*proc_cnt_fill)->setFixedSize(std::floor(220.0f * std::min(1.0f, static_cast<float>(cnt) / 400.0f)), 6.0f);
-                if (*rebuild_list) (*rebuild_list)();
-            };
-            static std::function<void(uint32_t)> fetch_page;
-            fetch_page = [fetching, show](uint32_t page) {
-                g_xbus_ptr->Call("com.freebsdx.Process", static_cast<uint32_t>(ProcessOpcode::ListTop),
-                    {reinterpret_cast<const uint8_t*>(&page), sizeof(page)},
-                    [fetching, show, page](const XBusMessage& r) {
-                        ProcessPage pg{};
-                        std::memcpy(&pg, r.payload_, sizeof(pg));
-                        if (pg.page_ != page) return;              // a late answer to an earlier round
-                        if (page == 0) fetching->clear();
-                        for (uint32_t i = 0; i < std::min<uint32_t>(pg.count_, 3); ++i) {
-                            ProcessEntry e = pg.entries_[i];
-                            e.name_[sizeof(e.name_) - 1] = '\0';
-                            e.user_[sizeof(e.user_) - 1] = '\0';
-                            fetching->push_back({static_cast<int>(e.pid_), e.name_, e.user_,
-                                                 static_cast<float>(e.cpu_pct10_) / 10.0f, e.rss_kb_ / 1024u,
-                                                 static_cast<char>(e.state_)});
-                        }
-                        if (pg.has_more_ && pg.count_ > 0) fetch_page(page + 1);
-                        else show();
-                    });
-            };
-            auto refresh = [cpu_val_lbl, cpu_bar_fill, mem_val_lbl, mem_bar_fill, uptime_lbl]() {
-            // 1. Fetch system stats via XBus
-            g_xbus_ptr->Call("com.freebsdx.System",
-                static_cast<uint32_t>(SystemOpcode::GetStats),
-                {},
-                [cpu_val_lbl, cpu_bar_fill,
-                 mem_val_lbl, mem_bar_fill,
-                 uptime_lbl](const XBusMessage& r) {
-                    SystemInfo s{};
-                    std::memcpy(&s, r.payload_, sizeof(s));
-                    s.uptime_[sizeof(s.uptime_) - 1] = '\0';
-
-                    // CPU card
-                    if (*cpu_val_lbl)
-                        (*cpu_val_lbl)->setText(
-                            std::to_string(s.cpu_usage_) + "% CPU");
-                    if (*cpu_bar_fill) {
-                        float frac = s.cpu_usage_ / 100.0f;
-                        (*cpu_bar_fill)->setFixedSize(
-                            std::clamp(220.0f * frac, 1.0f, 220.0f), 6.0f);   // (0 would mean "as wide as it likes")
-                    }
-
-                    // Memory card
-                    if (*mem_val_lbl) {
-                        char buf[64];
-                        std::snprintf(buf, sizeof(buf), "%u / %u MB",
-                            s.mem_used_mb_, s.mem_total_mb_);
-                        (*mem_val_lbl)->setText(buf);
-                    }
-                    if (*mem_bar_fill && s.mem_total_mb_ > 0) {
-                        float frac = static_cast<float>(s.mem_used_mb_) /
-                                     static_cast<float>(s.mem_total_mb_);
-                        (*mem_bar_fill)->setFixedSize(
-                            std::clamp(220.0f * frac, 1.0f, 220.0f), 6.0f);
-                    }
-
-                    // Uptime
-                    if (*uptime_lbl)
-                        (*uptime_lbl)->setText(
-                            std::string("up ") + s.uptime_);
-                });
-                fetch_page(0);
-            };
-            refresh();
-            std::thread([refresh]() {
-                while (true) {
-                    std::this_thread::sleep_for(std::chrono::seconds(2));
-                    XApplication::post(refresh);
-                }
-            }).detach();
+    // ── Every two seconds ───────────────────────────────────────────────────
+    void refresh() {
+        bus_->Call("com.freebsdx.Process", static_cast<uint32_t>(ProcessOpcode::GetLoad), {}, [this](const XBusMessage& m) {
+            SystemLoad l{};
+            std::memcpy(&l, m.payload_, sizeof(l));
+            const tasks::Totals now{l.at_ms_, l.cpu_busy_, l.cpu_all_, l.disk_read_, l.disk_written_, l.net_in_, l.net_out_, l.mem_used_, l.mem_all_};
+            const bool first = totals_.at_ms == 0;
+            if (!first) history_.add(tasks::between(totals_, now));
+            totals_ = now;
+            showCards();
         });
+        // One list at a time: mixed, two of them would leave programs out. (One that
+        // never ends is given up.)
+        if (reading_ && ++waited_ < 5) return;
+        reading_ = true;
+        waited_ = 0;
+        page(0, ++round_);
+    }
+
+    void page(uint32_t n, uint64_t round) {
+        bus_->Call("com.freebsdx.Process", static_cast<uint32_t>(ProcessOpcode::ListTop), {reinterpret_cast<const uint8_t*>(&n), sizeof(n)}, [this, n, round](const XBusMessage& m) {
+            if (round != round_) return;                         // a late answer to one given up
+            ProcessPage pg{};
+            std::memcpy(&pg, m.payload_, sizeof(pg));
+            if (n == 0) coming_.clear();
+            for (uint32_t i = 0; i < std::min<uint32_t>(pg.count_, 3); ++i) {
+                const ProcessEntry& e = pg.entries_[i];
+                coming_.push_back({static_cast<int>(e.pid_), std::string(e.name_, ::strnlen(e.name_, sizeof(e.name_))), std::string(e.user_, ::strnlen(e.user_, sizeof(e.user_))),
+                                   e.cpu_pct10_ / 10.0, uint64_t{e.rss_kb_} * 1024, static_cast<char>(e.state_), e.mine_ != 0, e.app_ != 0});
+            }
+            if (pg.has_more_ && pg.count_ > 0) { page(n + 1, round); return; }
+            reading_ = false;
+            keepChoice();
+            all_ = std::move(coming_);
+            coming_.clear();
+            checkEnding();
+            show();
+        });
+    }
+
+    XBusClient* bus_ = nullptr;
+    std::array<Card, 4> cards_;
+    tasks::Totals totals_;
+    tasks::History history_;
+    size_t at_ = tasks::Plot::kNone, pointed_ = 0;
+    std::shared_ptr<TextInputWidget> find_;
+    std::shared_ptr<TextWidget> when_, about_, count_;
+    std::shared_ptr<FlexRow> headings_;
+    std::shared_ptr<ListViewWidget> list_;
+    std::shared_ptr<ButtonWidget> end_;
+    std::vector<tasks::Process> all_, coming_, shown_;
+    uint64_t round_ = 0;
+    int waited_ = 0;
+    bool reading_ = false;
+    tasks::Sort sort_;
+    std::optional<tasks::Process> chosen_, ending_;
+    std::chrono::steady_clock::time_point asked_;
+};
+
+}  // namespace
+
+int main() {
+    static TaskManager app;
+    return XApplication::Run(app.build(), "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false, [](XBusClient& bus) { app.start(bus); });
 }
