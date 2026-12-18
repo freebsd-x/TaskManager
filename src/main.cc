@@ -23,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "shared/icons.h"
 
 #include <signal.h>
 #include <unistd.h>
@@ -205,7 +206,7 @@ private:
         const float ts = textScale();
         const auto heading = [this](const std::string& s, tasks::By by) {
             const bool on = sort_.by == by;
-            auto b = std::make_shared<ButtonWidget>(label(s + (on ? sort_.down ? " ▾" : " ▴" : ""), 12.0f, on ? kText : kDim), [this, by] {
+            auto b = std::make_shared<ButtonWidget>(label(s + (on ? sort_.down ? " " ICON_SMALL_DOWN : " " ICON_SMALL_UP : ""), 12.0f, on ? kText : kDim), [this, by] {
                 sort_ = tasks::clicked(sort_, by);
                 AppSettings::save("sort", tasks::sortText(sort_));
                 XApplication::post([this] { showHeadings(); show(); });
