@@ -10,6 +10,7 @@
 #include "xkit/application.h"
 #include "xkit/dialog.h"
 #include "xkit/list_view.h"
+#include "xkit/translator.h"
 #include "xkit/widget.h"
 #include "xkit/xbus_client.h"
 #include "shared/protocol.h"
@@ -45,7 +46,7 @@ constexpr Color kFirst{0.200f, 0.549f, 0.929f, 1.0f}, kSecond{0.906f, 0.400f, 0.
 constexpr auto kPatience = std::chrono::seconds(4);          // for a program asked to end
 
 std::shared_ptr<TextWidget> label(const std::string& s, float size, Color c, int weight = 400) {
-    auto t = std::make_shared<TextWidget>(s, size);
+    auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size);   // (in the desktop's language: a number stays as it is)
     t->setColor(c);
     t->setFontWeight(weight);
     return t;
@@ -59,6 +60,15 @@ struct Card {
     std::shared_ptr<TextWidget> top;
     std::shared_ptr<tasks::Plot> plot;
 };
+
+// "2 min 5 s ago" in the desktop's language (tasks::ago stays English for its test).
+std::string agoShown(int s) {
+    if (!fbx::xkit::korean()) return tasks::ago(s);
+    if (s <= 0) return "지금";
+    const int m = s / 60;
+    s %= 60;
+    return (m ? std::to_string(m) + "분" : "") + (m && s ? " " : "") + (s ? std::to_string(s) + "초" : "") + " 전";
+}
 
 class TaskManager {
 public:
@@ -80,7 +90,7 @@ public:
         find_->setFontSize(13.0f);
         find_->setPadding(8);
         find_->setCrossAxisAlignment(CrossAxisAlignment::Center);
-        find_->setPlaceholder("Filter by name…");
+        find_->setPlaceholder(fbx::xkit::tr("Filter by name…"));
         find_->setFlexGrow(1.0f);
         find_->setOnChanged([this](const std::string&) { show(); });
         when_ = label("", 12.0f, kDim);
@@ -95,7 +105,7 @@ public:
         headings_->setBackgroundColor(kPane);
         list_ = std::make_shared<ListViewWidget>();
         list_->setPlain(true);
-        list_->setAccessibilityLabel("Programs");
+        list_->setAccessibilityLabel(fbx::xkit::tr("Programs"));
         list_->setOnOpen([this](size_t i) { list_->setCurrent(i); chosen(); });
         auto scroll = std::make_shared<ScrollViewWidget>(list_);
         scroll->setFlexGrow(1.0f);
@@ -122,7 +132,7 @@ public:
 
     void start(XBusClient& bus) {
         bus_ = &bus;
-        XApplication::setTitle("Task Manager");
+        XApplication::setTitle(fbx::xkit::tr("Task Manager"));
         AppSettings::load("sort", [this](const std::string& v) { sort_ = tasks::sortOf(v); showHeadings(); show(); });
         refresh();
         std::thread([this] {
@@ -157,7 +167,7 @@ private:
         }
         values->setFixedSize(0, 32 * textScale());             // (so the graphs are all at one height)
         c.plot = std::make_shared<tasks::Plot>(tasks::History::kKept);
-        c.plot->setAccessibilityLabel(name + " over the last five minutes");
+        c.plot->setAccessibilityLabel(fbx::xkit::trf("{0} over the last five minutes", {fbx::xkit::tr(name)}));
         c.plot->on_pointed = [this, i](size_t at) { at_ = at; pointed_ = i; XApplication::post([this] { showCards(); }); };
         auto col = std::make_shared<FlexColumn>(Widgets{head, values, c.plot});
         col->setPadding(8);
@@ -190,13 +200,13 @@ private:
             if (i == 1 && totals_.mem_all) {
                 const auto whole = static_cast<double>(totals_.mem_all);
                 cards_[1].parts[0].text->setText(tasks::size(now.mem * whole));
-                c.top->setText("of " + tasks::size(whole));
+                c.top->setText(fbx::xkit::trf("of {0}", {tasks::size(whole)}));
             }
             const double top = c.share ? 1.0 : tasks::ceiling(most);
             if (!c.share) c.top->setText(tasks::speed(top));
             c.plot->set(std::move(lines), top);
         }
-        when_->setText(at_ < all.size() ? tasks::ago(static_cast<int>(at_) * tasks::History::kSeconds) : "Last 5 minutes");
+        when_->setText(at_ < all.size() ? agoShown(static_cast<int>(at_) * tasks::History::kSeconds) : fbx::xkit::tr("Last 5 minutes"));
         XApplication::requestFrame();
     }
 
@@ -204,7 +214,8 @@ private:
     void showHeadings() {
         headings_->clearChildren();
         const float ts = textScale();
-        const auto heading = [this](const std::string& s, tasks::By by) {
+        const auto heading = [this](const std::string& english, tasks::By by) {
+            const std::string s = fbx::xkit::tr(english);
             const bool on = sort_.by == by;
             auto b = std::make_shared<ButtonWidget>(label(s + (on ? sort_.down ? " " ICON_SMALL_DOWN : " " ICON_SMALL_UP : ""), 12.0f, on ? kText : kDim), [this, by] {
                 sort_ = tasks::clicked(sort_, by);
@@ -213,7 +224,7 @@ private:
             });
             b->setBackgroundColor({0, 0, 0, 0});
             b->setPadding(8);
-            b->setAccessibilityLabel("Sort by " + s + (on ? sort_.down ? ", now from the last" : ", now from the first" : ""));
+            b->setAccessibilityLabel(fbx::xkit::trf(on ? sort_.down ? "Sort by {0}, now from the last" : "Sort by {0}, now from the first" : "Sort by {0}", {s}));
             return b;
         };
         headings_->addChild(std::make_shared<Spacer>(8, 1));
@@ -243,11 +254,11 @@ private:
         size_t at = ListViewWidget::kNone;
         for (const auto& p : shown_) {
             if (chosen_ && p.pid == chosen_->pid) at = rows.size();
-            rows.push_back({.text = p.name, .cells = {std::to_string(p.pid), p.user, tasks::percent(p.cpu / 100), tasks::size(static_cast<double>(p.memory)), tasks::stateText(p.state)}});
+            rows.push_back({.text = p.name, .cells = {std::to_string(p.pid), p.user, tasks::percent(p.cpu / 100), tasks::size(static_cast<double>(p.memory)), fbx::xkit::tr(tasks::stateText(p.state))}});
         }
         list_->setRows(std::move(rows));
         list_->setCurrent(at);
-        count_->setText(shown_.size() == all_.size() ? std::to_string(all_.size()) + " running" : std::to_string(shown_.size()) + " of " + std::to_string(all_.size()) + " running");
+        count_->setText(shown_.size() == all_.size() ? fbx::xkit::trf("{0} running", {std::to_string(all_.size())}) : fbx::xkit::trf("{0} of {1} running", {std::to_string(shown_.size()), std::to_string(all_.size())}));
         XApplication::requestFrame();
     }
 
@@ -258,10 +269,10 @@ private:
     void chosen() {
         if (list_->current() >= shown_.size()) return;
         chosen_ = shown_[list_->current()];
-        say(chosen_->name + ", PID " + std::to_string(chosen_->pid) + (chosen_->mine ? "" : ". It belongs to the system or another user, so it can't be ended here."));
+        say(fbx::xkit::trf(chosen_->mine ? "{0}, PID {1}" : "{0}, PID {1}. It belongs to the system or another user, so it can't be ended here.", {chosen_->name, std::to_string(chosen_->pid)}));
         showEnd();
     }
-    void say(const std::string& s) { about_->setText(s); XApplication::requestFrame(); }
+    void say(const std::string& s) { about_->setText(fbx::xkit::tr(s)); XApplication::requestFrame(); }
     void showEnd() {
         const bool can = chosen_ && chosen_->mine;
         end_->setBackgroundColor(can ? kRed : kKey);
@@ -274,7 +285,7 @@ private:
         if (!chosen_ || !chosen_->mine) return;
         if (chosen_->pid == ::getpid()) { say("That's Task Manager itself. Close its window instead."); return; }
         const tasks::Process p = *chosen_;
-        Dialog::confirm("End " + p.name + "?", p.app ? "Anything not saved in it is lost." : "Whatever it's doing stops, and anything not saved in it is lost.", "End",
+        Dialog::confirm(fbx::xkit::trf("End {0}?", {p.name}), p.app ? "Anything not saved in it is lost." : "Whatever it's doing stops, and anything not saved in it is lost.", fbx::xkit::tr("End"),
                         [this, p] { end(p, SIGTERM); });
     }
 
@@ -282,7 +293,7 @@ private:
         ProcessKillRequest req{};
         req.pid_ = static_cast<uint32_t>(p.pid);
         req.signal_ = static_cast<uint32_t>(how);
-        say("Ending " + p.name + "…");
+        say(fbx::xkit::trf("Ending {0}…", {p.name}));
         bus_->Call("com.freebsdx.Process", static_cast<uint32_t>(ProcessOpcode::Kill), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
                    [this, p, how](const XBusMessage& m) {
                        ProcessKillResult r{};
@@ -297,7 +308,7 @@ private:
     void checkEnding() {
         const auto there = [this](const tasks::Process& p) { return std::ranges::any_of(all_, [&](const auto& q) { return q.pid == p.pid && q.name == p.name; }); };
         if (chosen_ && !there(*chosen_)) {
-            say(chosen_->name + " has ended.");
+            say(fbx::xkit::trf("{0} has ended.", {chosen_->name}));
             chosen_.reset();
             list_->setCurrent(ListViewWidget::kNone);
             showEnd();
@@ -306,8 +317,8 @@ private:
         if (!there(*ending_)) { ending_.reset(); return; }
         if (std::chrono::steady_clock::now() - asked_ < kPatience) return;
         const tasks::Process p = *std::exchange(ending_, std::nullopt);
-        say(p.name + " is still running.");
-        Dialog::show(p.name + " isn't reacting", "It was asked to end and is still running. Forcing ends it at once, whatever it's doing.",
+        say(fbx::xkit::trf("{0} is still running.", {p.name}));
+        Dialog::show(fbx::xkit::trf("{0} isn't reacting", {p.name}), "It was asked to end and is still running. Forcing ends it at once, whatever it's doing.",
                      {{"Leave It", nullptr, false}, {"Force", [this, p, there] { if (there(p)) end(p, SIGKILL); }, true}});
     }
 
