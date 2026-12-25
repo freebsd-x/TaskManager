@@ -35,9 +35,8 @@ using Widgets = std::vector<std::shared_ptr<Widget>>;
 
 namespace {
 
-constexpr Color kText{0.92f, 0.93f, 0.95f, 1.0f}, kDim{0.60f, 0.62f, 0.68f, 1.0f};
-constexpr Color kPane{0.12f, 0.12f, 0.15f, 1.0f}, kCard{0.17f, 0.17f, 0.20f, 1.0f}, kKey{0.22f, 0.22f, 0.26f, 1.0f};
-constexpr Color kRed{0.72f, 0.18f, 0.18f, 1.0f};
+constexpr ThemeRole kText = ThemeRole::Text, kDim = ThemeRole::TextSecondary;
+constexpr ThemeRole kPane = ThemeRole::Surface, kCard = ThemeRole::SurfaceRaised, kKey = ThemeRole::Background;
 // The graphs' two lines; far enough apart for any eyes, and each has its name beside it.
 constexpr Color kFirst{0.200f, 0.549f, 0.929f, 1.0f}, kSecond{0.906f, 0.400f, 0.141f, 1.0f};
 #ifndef REFRESH_MS
@@ -45,7 +44,7 @@ constexpr Color kFirst{0.200f, 0.549f, 0.929f, 1.0f}, kSecond{0.906f, 0.400f, 0.
 #endif
 constexpr auto kPatience = std::chrono::seconds(4);          // for a program asked to end
 
-std::shared_ptr<TextWidget> label(const std::string& s, float size, Color c, int weight = 400) {
+std::shared_ptr<TextWidget> label(const std::string& s, float size, ThemeRole c, int weight = 400) {
     auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size);   // (in the desktop's language: a number stays as it is)
     t->setColor(c);
     t->setFontWeight(weight);
@@ -86,14 +85,14 @@ public:
         find_ = std::make_shared<TextInputWidget>("");
         find_->setFixedSize(0, 34);
         find_->setBackgroundColor(kKey);
-        find_->setBorderRadius(6);
-        find_->setFontSize(13.0f);
+        find_->setBorderRadius(radius::control);
+        find_->setFontSize(textSize(TextRole::Body));
         find_->setPadding(8);
         find_->setCrossAxisAlignment(CrossAxisAlignment::Center);
         find_->setPlaceholder(fbx::xkit::tr("Filter by name…"));
         find_->setFlexGrow(1.0f);
         find_->setOnChanged([this](const std::string&) { show(); });
-        when_ = label("", 12.0f, kDim);
+        when_ = label("", textSize(TextRole::Body), kDim);
         auto bar = std::make_shared<FlexRow>(Widgets{find_, when_});
         bar->setPadding(8);
         bar->setGap(12);
@@ -110,12 +109,12 @@ public:
         auto scroll = std::make_shared<ScrollViewWidget>(list_);
         scroll->setFlexGrow(1.0f);
 
-        end_ = std::make_shared<ButtonWidget>(label("End Process", 13.0f, kText), [this] { askToEnd(); });
+        end_ = std::make_shared<ButtonWidget>(label("End Process", textSize(TextRole::Body), kText), [this] { askToEnd(); });
         end_->setPadding(8);
-        end_->setBorderRadius(8);
-        about_ = label("Click a program to choose it.", 12.0f, kDim);
+        end_->setBorderRadius(radius::control);
+        about_ = label("Click a program to choose it.", textSize(TextRole::Body), kDim);
         about_->setFlexGrow(1.0f);
-        count_ = label("", 12.0f, kDim);
+        count_ = label("", textSize(TextRole::Body), kDim);
         auto foot = std::make_shared<FlexRow>(Widgets{end_, about_, count_});
         foot->setPadding(8);
         foot->setGap(10);
@@ -124,7 +123,7 @@ public:
 
         auto root = std::make_shared<FlexColumn>(Widgets{graphs, bar, headings_, scroll, foot});
         root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-        root->setBackgroundColor({0.10f, 0.10f, 0.12f, 1.0f});
+        root->setBackgroundColor(ThemeRole::Background);
         showHeadings();
         showEnd();
         return root;
@@ -147,20 +146,20 @@ private:
     // ── The graphs ──────────────────────────────────────────────────────────
     std::shared_ptr<Widget> card(size_t i, const std::string& name) {
         Card& c = cards_[i];
-        c.top = label(c.share ? "100%" : "", 10.0f, kDim);
-        auto title = label(name, 12.0f, kDim, 600);
+        c.top = label(c.share ? "100%" : "", textSize(TextRole::Caption), kDim);
+        auto title = label(name, textSize(TextRole::Body), kDim, 600);
         title->setFlexGrow(1.0f);
         auto head = std::make_shared<FlexRow>(Widgets{title, c.top});
         head->setCrossAxisAlignment(CrossAxisAlignment::Center);
         auto values = std::make_shared<FlexColumn>();
         for (auto& p : c.parts) {
-            p.text = label("–", c.share ? 20.0f : 12.0f, kText, c.share ? 300 : 400);
+            p.text = label("–", c.share ? textSize(TextRole::Title) : textSize(TextRole::Body), kText, c.share ? 300 : 400);
             if (c.share) { values->addChild(p.text); continue; }
             auto key = std::make_shared<FlexRow>(Widgets{std::make_shared<Spacer>(8, 3)});
             key->setBackgroundColor(p.color);
             key->setKeepColors(true);
             key->setFixedSize(8, 3);
-            auto line = std::make_shared<FlexRow>(Widgets{key, label(p.name, 12.0f, kDim), p.text});
+            auto line = std::make_shared<FlexRow>(Widgets{key, label(p.name, textSize(TextRole::Body), kDim), p.text});
             line->setGap(6);
             line->setCrossAxisAlignment(CrossAxisAlignment::Center);
             values->addChild(line);
@@ -174,7 +173,8 @@ private:
         col->setGap(6);
         col->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
         col->setBackgroundColor(kCard);
-        col->setBorderRadius(8);
+        col->setRaised(true);
+        col->setBorderRadius(radius::card);
         col->setFlexBasis(0);
         col->setFlexGrow(1.0f);
         return col;
@@ -217,7 +217,7 @@ private:
         const auto heading = [this](const std::string& english, tasks::By by) {
             const std::string s = fbx::xkit::tr(english);
             const bool on = sort_.by == by;
-            auto b = std::make_shared<ButtonWidget>(label(s + (on ? sort_.down ? " " ICON_SMALL_DOWN : " " ICON_SMALL_UP : ""), 12.0f, on ? kText : kDim), [this, by] {
+            auto b = std::make_shared<ButtonWidget>(label(s + (on ? sort_.down ? " " ICON_SMALL_DOWN : " " ICON_SMALL_UP : ""), textSize(TextRole::Body), on ? kText : kDim), [this, by] {
                 sort_ = tasks::clicked(sort_, by);
                 AppSettings::save("sort", tasks::sortText(sort_));
                 XApplication::post([this] { showHeadings(); show(); });
@@ -275,7 +275,8 @@ private:
     void say(const std::string& s) { about_->setText(fbx::xkit::tr(s)); XApplication::requestFrame(); }
     void showEnd() {
         const bool can = chosen_ && chosen_->mine;
-        end_->setBackgroundColor(can ? kRed : kKey);
+        end_->setBackgroundColor(can ? ThemeRole::DangerFill : ThemeRole::SurfaceRaised);
+        end_->setColor(can ? ThemeRole::OnDanger : ThemeRole::TextSecondary);
         end_->setEnabled(can);
     }
 
