@@ -4,6 +4,7 @@
 // Its figures, the list and the ending go through the desktop (com.freebsdx.Process):
 // the sandbox allows none of them here.
 
+#include "shared/aside.h"
 #include "plot.h"
 #include "tasks.h"
 #include "xkit/app_settings.h"
@@ -134,12 +135,12 @@ public:
         XApplication::setTitle(fbx::xkit::tr("Task Manager"));
         AppSettings::load("sort", [this](const std::string& v) { sort_ = tasks::sortOf(v); showHeadings(); show(); });
         refresh();
-        std::thread([this] {
+        fbx::aside([this] {
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(REFRESH_MS));
                 XApplication::post([this] { refresh(); });
             }
-        }).detach();
+        });
     }
 
 private:
