@@ -351,7 +351,9 @@ private:
             if (n == 0) coming_.clear();
             for (uint32_t i = 0; i < std::min<uint32_t>(pg.count_, 3); ++i) {
                 const ProcessEntry& e = pg.entries_[i];
-                coming_.push_back({static_cast<int>(e.pid_), std::string(e.name_, ::strnlen(e.name_, sizeof(e.name_))), std::string(e.user_, ::strnlen(e.user_, sizeof(e.user_))),
+                const std::string name(e.name_, ::strnlen(e.name_, sizeof(e.name_)));
+                // (An app by the name the rest of the desktop has for it; a program's own is no word to translate.)
+                coming_.push_back({static_cast<int>(e.pid_), e.app_ ? fbx::xkit::tr(name) : name, std::string(e.user_, ::strnlen(e.user_, sizeof(e.user_))),
                                    e.cpu_pct10_ / 10.0, uint64_t{e.rss_kb_} * 1024, static_cast<char>(e.state_), e.mine_ != 0, e.app_ != 0});
             }
             if (pg.has_more_ && pg.count_ > 0) { page(n + 1, round); return; }
