@@ -288,8 +288,12 @@ private:
         if (chosen_->pid == ::getpid()) { say("That's Task Manager itself. Close its window instead."); return; }
         const tasks::Process p = *chosen_;
         Dialog::confirm(fbx::xkit::trf("End {0}?", {p.name}), p.app ? "Anything not saved in it is lost." : "Whatever it's doing stops, and anything not saved in it is lost.", fbx::xkit::tr("End"),
-                        [this, p] { end(p, SIGTERM); });
+                        // (Its number may be another's by now, if it ended while this was asked.)
+                        [this, p] { if (there(p)) end(p, SIGTERM); else say(fbx::xkit::trf("{0} has ended.", {p.name})); });
     }
+
+    // In the list, as of two seconds ago at most.
+    [[nodiscard]] bool there(const tasks::Process& p) const { return std::ranges::any_of(all_, [&](const auto& q) { return q.pid == p.pid && q.name == p.name; }); }
 
     void end(const tasks::Process& p, int how) {
         ProcessKillRequest req{};
@@ -308,7 +312,6 @@ private:
 
     // Is what was asked to end still there? Forcing it is the user's to say.
     void checkEnding() {
-        const auto there = [this](const tasks::Process& p) { return std::ranges::any_of(all_, [&](const auto& q) { return q.pid == p.pid && q.name == p.name; }); };
         if (chosen_ && !there(*chosen_)) {
             say(fbx::xkit::trf("{0} has ended.", {chosen_->name}));
             chosen_.reset();
@@ -321,7 +324,7 @@ private:
         const tasks::Process p = *std::exchange(ending_, std::nullopt);
         say(fbx::xkit::trf("{0} is still running.", {p.name}));
         Dialog::show(fbx::xkit::trf("{0} isn't reacting", {p.name}), "It was asked to end and is still running. Forcing ends it at once, whatever it's doing.",
-                     {{"Leave It", nullptr, false}, {"Force", [this, p, there] { if (there(p)) end(p, SIGKILL); }, true}});
+                     {{"Leave It", nullptr, false}, {"Force", [this, p] { if (there(p)) end(p, SIGKILL); }, true}});
     }
 
     // ── Every two seconds ───────────────────────────────────────────────────
