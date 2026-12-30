@@ -1,4 +1,5 @@
 #include "tasks.h"
+#include "shared/letter_case.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -89,8 +90,8 @@ std::string stateText(char s) {
 // Small letters and no spaces: "texted" finds Text Editor.
 static std::string plain(const std::string& s) {
     std::string out;
-    for (char c : s) if (c != ' ') out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
+    for (char c : s) if (c != ' ') out += c;
+    return fbx::shared::lowerCase(out);
 }
 
 std::vector<Process> listed(std::vector<Process> all, const std::string& find, Sort sort) {
