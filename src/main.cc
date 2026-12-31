@@ -287,7 +287,13 @@ private:
         if (!chosen_ || !chosen_->mine) return;
         if (chosen_->pid == ::getpid()) { say("That's Task Manager itself. Close its window instead."); return; }
         const tasks::Process p = *chosen_;
-        Dialog::confirm(fbx::xkit::trf("End {0}?", {p.name}), p.app ? "Anything not saved in it is lost." : "Whatever it's doing stops, and anything not saved in it is lost.", fbx::xkit::tr("End"),
+        // (Asked a moment ago, and it's there yet: it asks something itself, or it was told to stay.)
+        if (waiting_ && waiting_->pid == p.pid && waiting_->name == p.name && std::chrono::steady_clock::now() - asked_ < std::chrono::minutes(1)) {
+            waiting_.reset();
+            offerForce(p, fbx::xkit::trf("{0} is still open", {p.name}), "It was asked to close and may be waiting for an answer. Forcing ends it at once, and anything not saved in it is lost.");
+            return;
+        }
+        Dialog::confirm(fbx::xkit::trf("End {0}?", {p.name}), p.app ? "It may ask about unsaved work first. If it doesn't, anything not saved in it is lost." : "Whatever it's doing stops, and anything not saved in it is lost.", fbx::xkit::tr("End"),
                         // (Its number may be another's by now, if it ended while this was asked.)
                         [this, p] { if (there(p)) end(p, SIGTERM); else say(fbx::xkit::trf("{0} has ended.", {p.name})); });
     }
@@ -306,6 +312,12 @@ private:
                        std::memcpy(&r, m.payload_, sizeof(r));
                        r.message_[sizeof(r.message_) - 1] = '\0';
                        if (!r.ok_) { say(r.message_); return; }
+                       if (r.ok_ == 2) {
+                           waiting_ = p;
+                           asked_ = std::chrono::steady_clock::now();
+                           say(fbx::xkit::trf("{0} was asked to close. To force it, choose End Process again.", {p.name}));
+                           return;
+                       }
                        if (how == SIGTERM) { ending_ = p; asked_ = std::chrono::steady_clock::now(); }
                    });
     }
@@ -318,13 +330,16 @@ private:
             list_->setCurrent(ListViewWidget::kNone);
             showEnd();
         }
+        if (waiting_ && !there(*waiting_)) waiting_.reset();
         if (!ending_) return;
         if (!there(*ending_)) { ending_.reset(); return; }
         if (std::chrono::steady_clock::now() - asked_ < kPatience) return;
         const tasks::Process p = *std::exchange(ending_, std::nullopt);
         say(fbx::xkit::trf("{0} is still running.", {p.name}));
-        Dialog::show(fbx::xkit::trf("{0} isn't reacting", {p.name}), "It was asked to end and is still running. Forcing ends it at once, whatever it's doing.",
-                     {{"Leave It", nullptr, false}, {"Force", [this, p] { if (there(p)) end(p, SIGKILL); }, true}});
+        offerForce(p, fbx::xkit::trf("{0} isn't reacting", {p.name}), "It was asked to end and is still running. Forcing ends it at once, whatever it's doing.");
+    }
+    void offerForce(const tasks::Process& p, const std::string& title, const std::string& text) {
+        Dialog::show(title, text, {{"Leave It", nullptr, false}, {"Force", [this, p] { if (there(p)) end(p, SIGKILL); }, true}});
     }
 
     // ── Every two seconds ───────────────────────────────────────────────────
@@ -385,6 +400,7 @@ private:
     bool reading_ = false;
     tasks::Sort sort_;
     std::optional<tasks::Process> chosen_, ending_;
+    std::optional<tasks::Process> waiting_;                 // asked to close, as its close button does
     std::chrono::steady_clock::time_point asked_;
 };
 
